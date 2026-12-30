@@ -1,6 +1,7 @@
 use parquet::data_type::{ByteArray, ByteArrayType};
 use pg_bigdecimal::{PgNumeric, BigDecimal, BigInt};
 use bigdecimal::ToPrimitive;
+use std::sync::OnceLock;
 
 use crate::appenders::{ByteArrayColumnAppender, ColumnAppender, PreprocessAppender, PrimitiveParquetType, UnwrapOptionAppender, new_autoconv_generic_appender};
 use crate::myfrom::MyFrom;
@@ -9,28 +10,27 @@ use arrow::array::{ArrayRef, BinaryBuilder};
 use arrow::datatypes::DataType as ArrowDataType;
 
 
-fn convert_decimal_to_bytes(d: &BigDecimal, scale: i32, precision: u32) -> Vec<u8> {
-	let dd = d.with_prec(precision as u64).with_scale(scale as i64);
-	let (int, exp) = dd.into_bigint_and_exponent();
-	debug_assert_eq!(exp, scale as i64);
-	int.to_signed_bytes_be()
-}
-
-pub fn convert_decimal_to_int<Int: TryFrom<BigInt>>(d: &BigDecimal, scale: i32, precision: u32) -> Option<Int>
-	where Int::Error: std::fmt::Display {
-	debug_assert!(precision <= 18);
-	let dd = d.with_prec(precision as u64).with_scale(scale as i64);
-	let (int, exp) = dd.into_bigint_and_exponent();
-	debug_assert_eq!(exp, scale as i64);
-	int.try_into().map_err(|err| {
-		eprintln!("Error converting decimal number {}, the value is replaced by NULL: {}", d, err)
-	}).ok()
+fn decimal_converter(scale: i32, precision: u32) -> impl Fn(&BigDecimal) -> Option<BigInt> {
+	let limit = OnceLock::new();
+	move |d| {
+		let dd = d.with_prec(precision as u64).with_scale(scale as i64);
+		let (int, exp) = dd.into_bigint_and_exponent();
+		debug_assert_eq!(exp, scale as i64);
+		let limit = limit.get_or_init(|| BigInt::from(10u8).pow(precision));
+		if int.magnitude() >= limit.magnitude() {
+			eprintln!("Error converting decimal number {}, the value is replaced by NULL: does not fit DECIMAL({}, {})", d, precision, scale);
+			return None;
+		}
+		Some(int)
+	}
 }
 
 pub fn new_decimal_bytes_appender(precision: u32, scale: i32) -> impl ColumnAppender<PgNumeric> {
 	let inner = ByteArrayColumnAppender::<Vec<u8>, _>::new(|v| &v);
+	let convert = decimal_converter(scale, precision);
 	PreprocessAppender::new(UnwrapOptionAppender::new(inner), move |value: &PgNumeric| {
-		value.n.as_ref().map(|n| convert_decimal_to_bytes(n, scale, precision))
+		let int = convert(value.n.as_ref()?)?;
+		Some(int.to_signed_bytes_be())
 	})
 }
 
@@ -38,9 +38,15 @@ pub fn new_decimal_int_appender<Int: TryFrom<BigInt> + Clone, TPq: PrimitiveParq
 	where Int::Error: std::fmt::Display,
 		TPq::T: Clone + crate::appenders::RealMemorySize,
 		TPq::T: MyFrom<Int>{
+	debug_assert!(precision <= 18);
 	let inner = UnwrapOptionAppender::new(new_autoconv_generic_appender::<Int, TPq>());
+	let convert = decimal_converter(scale, precision);
 	PreprocessAppender::new(inner, move |value: &PgNumeric| {
-		value.n.as_ref().and_then(|n| convert_decimal_to_int::<Int>(n, scale, precision))
+		let n = value.n.as_ref()?;
+		let int = convert(n)?;
+		int.try_into().map_err(|err| {
+			eprintln!("Error converting decimal number {}, the value is replaced by NULL: {}", n, err)
+		}).ok()
 	})
 }
 

@@ -261,6 +261,24 @@ class TestBasic(unittest.TestCase):
             assert row_group.column(2).statistics.min == Decimal('-20.1')  # high_precision
             assert row_group.column(2).statistics.max == 10
 
+    def test_decimal_precision_overflow(self):
+        for precision, scale in [(9, 4), (18, 4), (38, 18)]:
+            with self.subTest(precision=precision, scale=scale):
+                maximum = "9" * (precision - scale) + "." + "9" * scale
+                overflow = "1" + "0" * (precision - scale)
+                file = wrappers.run_export(
+                    f"decimal_overflow_{precision}",
+                    f"""SELECT value FROM (VALUES
+                         (1, {maximum}::numeric), (2, -{maximum}::numeric),
+                         (3, {overflow}::numeric), (4, -{overflow}::numeric),
+                         (5, {maximum}5::numeric), (6, NULL::numeric)
+                       ) AS t(id, value) ORDER BY id""",
+                    options=[f"--decimal-precision={precision}", f"--decimal-scale={scale}", "--numeric-handling=decimal"],
+                )
+                table = pq.read_table(file)
+                table.validate(full=True)
+                self.assertEqual(table["value"].to_pylist(), [Decimal(maximum), Decimal("-" + maximum), None, None, None, None])
+
     def test_numeric_f64(self):
         file = wrappers.create_and_export(
             "numeric_types", "id",
