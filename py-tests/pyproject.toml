@@ -13,7 +13,7 @@ requires-python = ">=3.12,<4.0"
 
 [tool.poetry.dependencies]
 numpy = "^2.4.2"
-pyarrow = "^23.0.1"
+pyarrow = ">=23.0.1,<27.0.0"
 psycopg = "^3.2.10"
 duckdb = "^1.4.4"
 polars = "^1.24.0"
